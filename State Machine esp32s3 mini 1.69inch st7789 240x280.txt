@@ -1,0 +1,240 @@
+#define LGFX_USE_V1
+#include <LovyanGFX.hpp>
+#include <WiFi.h>
+#include <time.h>
+#include <Adafruit_NeoPixel.h>
+
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7789 _panel_instance;
+  lgfx::Bus_SPI _bus_instance;
+  lgfx::Light_PWM _light_instance;
+public:
+  LGFX(void) {
+    { auto cfg = _bus_instance.config(); cfg.spi_host = SPI2_HOST; cfg.pin_sclk = 13; cfg.pin_mosi = 12; cfg.pin_dc = 10; _bus_instance.config(cfg); _panel_instance.setBus(&_bus_instance); }
+    { auto cfg = _panel_instance.config(); cfg.pin_cs = 9; cfg.pin_rst = 11; cfg.panel_width = 240; cfg.panel_height = 280; cfg.offset_y = 20; cfg.invert = true; _panel_instance.config(cfg); }
+    { auto cfg = _light_instance.config(); cfg.pin_bl = 8; _light_instance.config(cfg); _panel_instance.setLight(&_light_instance); }
+    setPanel(&_panel_instance);
+  }
+};
+LGFX tft;
+
+const char* ssid = "yourssid"; 
+const char* password = "yourpass";
+const int BTN_NEXT = 6, BTN_SEL = 7, RGB_PIN = 48;
+Adafruit_NeoPixel pixel(1, RGB_PIN, NEO_GRB + NEO_KHZ800);
+
+enum State { MAIN_MENU, RGB_CTRL, CPU_TEMP, WIFI_CLOCK, NET_SCAN, ENGINE_3D, GAME_OF_LIFE };
+State curState = MAIN_MENU;
+int menuIdx = 0, rgbIdx = 0, shapeIdx = 0;
+unsigned long shapeTimer = 0, lastClickTime = 0;
+int clickCount = 0;
+bool scanStarted = false;
+
+// 3D & GOL
+float rotX = 0, rotY = 0;
+struct Point3D { float x, y, z; };
+#define GW 40
+#define GH 46
+bool world[GW][GH], nextW[GW][GH];
+
+void setup() {
+  tft.init(); tft.setRotation(0);
+  pinMode(BTN_NEXT, INPUT_PULLUP); pinMode(BTN_SEL, INPUT_PULLUP);
+  pixel.begin(); pixel.setBrightness(50);
+  configTime(3600, 0, "pool.ntp.org");
+  drawUI();
+}
+
+void loop() {
+  handleInput(); // Always check input first
+  switch (curState) {
+    case RGB_CTRL:    runRGB(); break;
+    case CPU_TEMP:    runTemp(); break;
+    case WIFI_CLOCK:  runClock(); break;
+    case ENGINE_3D:   run3D(); break;
+    case GAME_OF_LIFE: runGOL(); break;
+    case NET_SCAN:    runScanner(); break;
+    default: break;
+  }
+}
+
+void handleInput() {
+  // Navigation
+  if (digitalRead(BTN_NEXT) == LOW) {
+    if (curState == MAIN_MENU) { menuIdx = (menuIdx + 1) % 6; drawUI(); }
+    else if (curState == RGB_CTRL) { rgbIdx = (rgbIdx + 1) % 4; drawUI(); }
+    delay(200);
+  }
+
+  // Selection / Double-Click Exit
+  static bool lastBtnState = HIGH;
+  bool currentBtnState = digitalRead(BTN_SEL);
+  
+  if (lastBtnState == HIGH && currentBtnState == LOW) {
+    unsigned long now = millis();
+    if (now - lastClickTime < 350) { // Double Click
+      clickCount = 0; 
+      curState = MAIN_MENU; 
+      scanStarted = false;
+      tft.fillScreen(0); pixel.clear(); pixel.show();
+      drawUI();
+    } else {
+      clickCount = 1;
+    }
+    lastClickTime = now;
+    delay(50); 
+  }
+
+  if (clickCount == 1 && (millis() - lastClickTime > 350)) {
+    if (curState == MAIN_MENU) {
+      curState = (State)(menuIdx + 1);
+      tft.fillScreen(0);
+      if (curState == WIFI_CLOCK) WiFi.begin(ssid, password);
+      if (curState == GAME_OF_LIFE) { for(int i=0;i<GW;i++)for(int j=0;j<GH;j++) world[i][j]=random(2); }
+      drawUI();
+    }
+    clickCount = 0;
+  }
+  lastBtnState = currentBtnState;
+}
+
+void drawUI() {
+  if (curState != MAIN_MENU && curState != RGB_CTRL) return;
+  tft.startWrite();
+  if (curState == MAIN_MENU) {
+    tft.fillScreen(0);
+    tft.drawRoundRect(10, 10, 220, 260, 15, 0x07FF); 
+    tft.setTextColor(0xF81F); tft.setTextSize(2); tft.setCursor(65, 35); tft.print("SYSTEM-S3");
+    const char* names[] = {"RGB CONTROL", "CPU TEMP", "WIFI CLOCK", "NET SCAN", "3D ENGINE", "GAME OF LIFE"};
+    for (int i = 0; i < 6; i++) {
+      bool active = (i == menuIdx);
+      tft.setTextColor(active ? 0x07FF : 0x7BEF);
+      tft.setCursor(50, 85 + (i * 30));
+      tft.printf("%s%s", active ? "> " : "  ", names[i]);
+    }
+  } else if (curState == RGB_CTRL) {
+    tft.fillScreen(0);
+    tft.setTextColor(0x07FF); tft.setTextSize(2); tft.setCursor(50, 45); tft.print("COLOR MODE");
+    const char* rModes[] = {"RED", "GREEN", "BLUE", "SLOW FADE"};
+    for (int i = 0; i < 4; i++) {
+      tft.setTextColor(i == rgbIdx ? 0xF81F : 0xFFFF);
+      tft.setCursor(65, 105 + (i * 40)); tft.print(rModes[i]);
+    }
+  }
+  tft.endWrite();
+}
+
+void runRGB() {
+  static uint16_t h = 0;
+  if (rgbIdx == 0) pixel.setPixelColor(0, 255, 0, 0);
+  else if (rgbIdx == 1) pixel.setPixelColor(0, 0, 255, 0);
+  else if (rgbIdx == 2) pixel.setPixelColor(0, 0, 0, 255);
+  else { h += 15; pixel.setPixelColor(0, pixel.gamma32(pixel.ColorHSV(h))); } 
+  pixel.show();
+}
+
+void runTemp() {
+  static float lastT = 0;
+  float t = temperatureRead();
+  // Only redraw if the temperature changes by more than 0.5 degrees
+  if (abs(t - lastT) >= 0.5) {
+    tft.fillRect(40, 110, 160, 60, 0); // Clear local area only
+    tft.setCursor(50, 120); tft.setTextColor(0x07FF); tft.setTextSize(5);
+    tft.printf("%.1f C", t);
+    lastT = t;
+  }
+}
+
+void runClock() {
+  struct tm ti;
+  tft.startWrite();
+  if (!getLocalTime(&ti)) { 
+    tft.setCursor(45, 130); tft.setTextSize(2); tft.setTextColor(0x7BEF, 0); tft.print("CONNECTING..."); 
+  } else {
+    tft.setTextColor(0x07FF, 0); tft.setTextSize(6); 
+    tft.setCursor(25, 90); tft.printf("%02d:%02d", ti.tm_hour, ti.tm_min);
+    tft.setTextSize(3); tft.setTextColor(0xF81F, 0); tft.setCursor(35, 160);
+    tft.printf("%02d-%02d-%d", ti.tm_mday, ti.tm_mon+1, ti.tm_year+1900);
+  }
+  tft.setTextSize(2); tft.setTextColor(0xFFFF, 0); tft.setCursor(25, 220);
+  tft.print(WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "NO IP ADDRESS");
+  tft.endWrite();
+}
+
+void runScanner() {
+  if (!scanStarted) {
+    tft.fillScreen(0); tft.setCursor(40, 20); tft.setTextColor(0x07FF); tft.setTextSize(2);
+    tft.print("SCANNING...");
+    WiFi.scanNetworks(true); 
+    scanStarted = true;
+  }
+  int n = WiFi.scanComplete();
+  if(n >= 0) {
+    tft.fillScreen(0);
+    for (int i = 0; i < min(n, 7); i++) {
+      tft.setCursor(45, 40 + (i * 30)); 
+      tft.setTextColor(0xFFFF); tft.printf("%s", WiFi.SSID(i).substring(0,10).c_str());
+      tft.setTextColor(0xF81F); tft.printf(" %d", WiFi.RSSI(i));
+    }
+    WiFi.scanDelete(); scanStarted = false; delay(3000);
+  }
+}
+
+void run3D() {
+  if (millis() - shapeTimer > 5000) { shapeIdx = (shapeIdx + 1) % 7; shapeTimer = millis(); }
+  rotX += 0.04; rotY += 0.03;
+  tft.startWrite(); tft.fillScreen(0);
+  uint16_t clrs[] = {0x07FF, 0xF81F, 0x07E0, 0xFFE0, 0x001F, 0xF800, 0xFFFF};
+  int s = 50; Point3D p[8]; 
+  if(shapeIdx == 0) { // Cube
+     p[0]={-s,-s,-s}; p[1]={s,-s,-s}; p[2]={s,s,-s}; p[3]={-s,s,-s}; p[4]={-s,-s,s}; p[5]={s,-s,s}; p[6]={s,s,s}; p[7]={-s,s,s};
+  } else {
+     for(int i=0; i<8; i++) { float a = i*PI/2; p[i] = {(float)cos(a)*s, (i<4?-s:s), (float)sin(a)*s}; }
+  }
+  int x2[8], y2[8];
+  for(int i=0; i<8; i++) {
+    float y = p[i].y * cos(rotX) - p[i].z * sin(rotX);
+    float z = p[i].y * sin(rotX) + p[i].z * cos(rotX);
+    float x = p[i].x * cos(rotY) + z * sin(rotY);
+    x2[i] = 120 + x; y2[i] = 140 + y;
+  }
+  for(int i=0; i<4; i++) {
+    tft.drawLine(x2[i], y2[i], x2[(i+1)%4], y2[(i+1)%4], clrs[shapeIdx]);
+    tft.drawLine(x2[i+4], y2[i+4], x2[((i+1)%4)+4], y2[((i+1)%4)+4], clrs[shapeIdx]);
+    tft.drawLine(x2[i], y2[i], x2[i+4], y2[i+4], clrs[shapeIdx]);
+  }
+  tft.endWrite();
+}
+
+void runGOL() {
+  static uint8_t colorShift = 0;
+  colorShift += 10;
+  int count = 0;
+  tft.startWrite();
+  for (int x = 0; x < GW; x++) {
+    for (int y = 0; y < GH; y++) {
+      int n = 0;
+      for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++)
+          if (i != 0 || j != 0) n += world[(x + i + GW) % GW][(y + j + GH) % GH];
+      nextW[x][y] = world[x][y] ? (n == 2 || n == 3) : (n == 3);
+      if (nextW[x][y]) { 
+        uint16_t c = tft.color888(x*6 + colorShift, 255 - (y*4), 180 + colorShift);
+        tft.fillRect(x * 6, y * 6, 5, 5, c); 
+        count++; 
+      } else if (world[x][y]) { // Only clear if it was alive
+        tft.fillRect(x * 6, y * 6, 5, 5, 0); 
+      }
+    }
+  }
+  memcpy(world, nextW, sizeof(world));
+  tft.fillRect(175, 0, 65, 25, 0); tft.setCursor(183, 5);
+  tft.setTextColor(0xFFFF); tft.setTextSize(2); tft.print(count);
+  tft.endWrite();
+  
+  // Critical fix: allow button checks during the delay
+  for(int i=0; i<15; i++) {
+    handleInput();
+    if(curState == MAIN_MENU) return;
+    delay(10);
+  }
+}
